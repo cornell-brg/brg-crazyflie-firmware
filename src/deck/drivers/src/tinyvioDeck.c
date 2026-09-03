@@ -36,6 +36,8 @@
 #include "param.h"
 #include "i2cdev.h"
 #include "supervisor.h"              /* arm state -> autonomous capture stop   */
+#include "estimator.h"               /* estimatorEnqueuePose (producer swap)   */
+#include "math3d.h"                  /* mount-rotation quaternion compose      */
 
 #include "tinyvio_deck_protocol.h"   /* vendored from the tiny-vio repo (v0x02) */
 #include "app_channel.h"             /* CF -> host bulk download transport    */
@@ -87,6 +89,47 @@ static int16_t quantQuat(float v) {
  * via (hi << 16) | lo. */
 static uint16_t tUsHi = 0, tUsLo = 0;
 static uint32_t lastAlive = 0;
+
+/* ── Producer swap: fuse the deck pose into the CF EKF (closed-loop bring-up) ──
+ *
+ * OFF by default (fuse=0): the driver behaves exactly as the log-only flights
+ * did, and the Vicon extPose path is untouched. Flip tinyvio.fuse at runtime to
+ * point the deck at the same queue extPoseHandler feeds — and back, mid-flight,
+ * if needed.
+ *
+ * Frames. The wire quat is JPL q_GtoI (deck IMU in the pad/board world). Read
+ * verbatim into a Hamilton body->world quaternion it is ALREADY the deck IMU's
+ * body->world rotation (R_JPL(q) = R_Ham(q)^T, and q_GtoI vs q_ItoG is a second
+ * transpose — the two cancel; validated empirically on the 08-25 flights: the
+ * deck-vs-Vicon offset is constant to <2 deg under this reading, and wobbles
+ * under any other). What remains is the MOUNT: the deck IMU sits on the airframe
+ * x<->y swapped with z DOWN, i.e. rotated 180 deg about the (1,1,0)/sqrt(2)
+ * diagonal. Yaw content is taken from the connector geometry (exact by
+ * construction — the log-derived yaw is contaminated by the arbitrary
+ * pad-vs-room heading of the measurement flights); the measured residual
+ * roll/pitch fine error is 1-2 deg and is deliberately NOT folded in yet.
+ * qqmul(q_deck, qMount) composes on the body side: q_body->pad.
+ *
+ * Position is the deck-IMU origin in the pad frame, fused as-is: the deck->CF
+ * lever arm (~cm, from CAD) is a near-constant offset at hover attitude and is
+ * left for the speed ladder.
+ *
+ * The pad world is NOT the Vicon world — deliberately. The vehicle flies in the
+ * frame it took off in; trajectory alignment absorbs the room rotation in
+ * evaluation (closed-loop brief section 4).
+ *
+ * R starts deliberately fat (stdDevPos 0.1 m against a measured 2-6 cm honest
+ * sigma; stdDevQuat 0.5 rad ~ a loose yaw anchor) and is walked down in flight —
+ * both are runtime params. fuseMinMs decimates: the deck's errors are strongly
+ * time-correlated (autocorr 1-13 s), so at the native ~100 Hz publish rate the
+ * EKF would double-count; 100 ms (10 Hz) is the §7-informed start. */
+static uint8_t  fuseEnable  = 0;      /* param: 1 = enqueue poses into the EKF   */
+static uint16_t fuseMinMs   = 100;    /* param: min interval between fused poses */
+static float    fusePosStd  = 0.1f;   /* param: m                                */
+static float    fuseQuatStd = 0.5f;   /* param: rad                              */
+static uint32_t fuseCount   = 0;      /* LOG: poses actually enqueued            */
+static uint32_t lastFuseTus = 0;
+static uint32_t lastFuseTick = 0;
 
 /* TELEM block decode (LOG floats; only polled when deck has CAP_TELEM) */
 static float    stdPosX = 0, stdPosY = 0, stdPosZ = 0;  /* σ position (m)         */
@@ -348,6 +391,34 @@ static void tinyvioTask(void *param) {
       const uint32_t t32 = (uint32_t)d.timestamp_us;
       tUsLo = (uint16_t)(t32 & 0xFFFFu);
       tUsHi = (uint16_t)(t32 >> 16);
+
+      /* Fusion (see the block comment at fuseEnable). Gates, in order: the
+       * runtime switch; the deck's own usability verdict (TRACKING/DEGRADED);
+       * a FRESH pose (t32 changed — at 50 Hz polling of the deck's publish
+       * stream, repeats must never be re-fused as independent measurements);
+       * and the decimation interval. Full-precision d.* off the burst read —
+       * the quantised LOG mirrors above are for the radio only. */
+      if (fuseEnable && poseUsable && t32 != lastFuseTus &&
+          (uint32_t)(xTaskGetTickCount() - lastFuseTick) >= M2T(fuseMinMs)) {
+        /* Mount: 180 deg about (1,1,0)/sqrt(2) — x<->y swap, z flip. */
+        const struct quat qMount = mkquat(0.70710678f, 0.70710678f, 0.0f, 0.0f);
+        const struct quat qd = mkquat(d.quat[0], d.quat[1], d.quat[2], d.quat[3]);
+        const struct quat qb = qnormalize(qqmul(qd, qMount));
+        poseMeasurement_t pm;
+        pm.x = d.pos[0];
+        pm.y = d.pos[1];
+        pm.z = d.pos[2];
+        pm.quat.x = qb.x;
+        pm.quat.y = qb.y;
+        pm.quat.z = qb.z;
+        pm.quat.w = qb.w;
+        pm.stdDevPos  = fusePosStd;
+        pm.stdDevQuat = fuseQuatStd;
+        estimatorEnqueuePose(&pm);
+        fuseCount++;
+        lastFuseTus = t32;
+        lastFuseTick = xTaskGetTickCount();
+      }
     }
 
     /* (3) Estimator command channel: issue once, read back the ack. */
@@ -521,7 +592,21 @@ LOG_ADD(LOG_UINT16, updateUs, &updateUs)
 LOG_ADD(LOG_UINT8, clones, &clones)
 LOG_GROUP_STOP(tinyvio)
 
+LOG_GROUP_START(tinyviofuse)
+/** @brief Poses actually enqueued into the EKF (0 while tinyvio.fuse == 0) */
+LOG_ADD(LOG_UINT32, count, &fuseCount)
+LOG_GROUP_STOP(tinyviofuse)
+
 PARAM_GROUP_START(tinyvio)
+/** @brief 1 = fuse the deck pose into the CF EKF; 0 (default) = log-only.
+ *  Runtime-switchable both ways — the Vicon extPose path is independent. */
+PARAM_ADD(PARAM_UINT8, fuse, &fuseEnable)
+/** @brief Minimum interval between fused poses, ms (decimation vs correlated errors) */
+PARAM_ADD(PARAM_UINT16, fuseMinMs, &fuseMinMs)
+/** @brief stdDevPos handed to the EKF, m (start fat, walk down in flight) */
+PARAM_ADD(PARAM_FLOAT, fusePosStd, &fusePosStd)
+/** @brief stdDevQuat handed to the EKF, rad (loose = gentle yaw anchor) */
+PARAM_ADD(PARAM_FLOAT, fuseQuatStd, &fuseQuatStd)
 /** @brief Write a TINYVIO_CMD_* value to issue that command to the deck once */
 PARAM_ADD(PARAM_UINT8, cmd, &reqCmd)
 /** @brief Capture command: write a TINYVIO_CAP_CMD_* to relay it once (auto-clears) */
